@@ -1,8 +1,8 @@
-package main
+package audio
 
 import (
 	"errors"
-	"log"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gopxl/beep"
+	"github.com/gopxl/beep/effects"
 	"github.com/gopxl/beep/flac"
 	"github.com/gopxl/beep/mp3"
 	"github.com/gopxl/beep/speaker"
@@ -19,22 +20,24 @@ import (
 
 // Helpers
 
+var ErrUnsupportedFormat = errors.New("unsupported audio format")
+
 func openFile(path string) (string, *os.File, error) {
 
-	file, err := os.Open(path)
-
-	if err != nil {
-		log.Fatal(err)
-	}
-
 	allowedFormats := []string{".mp3", ".wav", ".flac", ".ogg"}
-	ext := filepath.Ext(path)
+	ext := strings.ToLower(filepath.Ext(path))
 
 	if slices.Contains(allowedFormats, ext) {
-		return strings.ToLower(ext), file, nil
+
+		file, err := os.Open(path)
+		if err != nil {
+			return "", nil, fmt.Errorf("open audio file %q: %w", path, err)
+		}
+
+		return ext, file, nil
 	}
 
-	return ext, nil, errors.New("Format is not supported.")
+	return "", nil, fmt.Errorf("%w: %s", ErrUnsupportedFormat, ext)
 }
 
 func decodeFile(ext string, file *os.File) (beep.StreamSeekCloser, beep.Format, error) {
@@ -49,43 +52,69 @@ func decodeFile(ext string, file *os.File) (beep.StreamSeekCloser, beep.Format, 
 	case ".ogg":
 		return vorbis.Decode(file)
 	}
-	return nil, beep.Format{}, nil
+	return nil, beep.Format{}, fmt.Errorf("%w: %s", ErrUnsupportedFormat, ext)
 }
 
-func playSong(streamer beep.StreamSeekCloser, format beep.Format) {
+// Config player components
 
-	defer streamer.Close()
+func configureSong(streamer beep.StreamSeekCloser, format beep.Format) *Playback {
 
 	resampled := beep.Resample(4, format.SampleRate, targetSampleRate, streamer)
 
-	done := make(chan bool)
-	speaker.Play(beep.Seq(resampled, beep.Callback(func() {
-		done <- true
-	})))
+	ctrl := &beep.Ctrl{
+		Streamer: resampled,
+		Paused:   false,
+	}
 
-	<-done
+	volume := &effects.Volume{
+		Streamer: ctrl,
+		Base:     2,
+		Volume:   0,
+		Silent:   false,
+	}
+
+	return &Playback{
+		ctrl:   ctrl,
+		volume: volume,
+		source: streamer,
+	}
 }
 
-func stopIfError(err error) {
+// Set constant sample rate for the speaker
+
+const targetSampleRate = beep.SampleRate(44100)
+
+func InitSpeaker(sample beep.SampleRate, buffer int) error {
+	err := speaker.Init(targetSampleRate, targetSampleRate.N(time.Second/10))
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("initialize audio speaker: %w", err)
 	}
+	return nil
 }
 
 // Main
 
-const targetSampleRate = beep.SampleRate(44100)
-
-func main() {
-
-	err := speaker.Init(targetSampleRate, targetSampleRate.N(time.Second/10))
-
-	song_path := os.Args[1]
+func GetSong(song_path string) (*Playback, error) {
 
 	ext, file, err := openFile(song_path)
-	stopIfError(err)
-	streamer, format, err := decodeFile(ext, file)
-	stopIfError(err)
+	if err != nil {
+		return nil, err
+	}
 
-	playSong(streamer, format)
+	closeFile := true
+
+	defer func() {
+		if closeFile {
+			_ = file.Close()
+		}
+	}()
+
+	streamer, format, err := decodeFile(ext, file)
+	if err != nil {
+		return nil, fmt.Errorf("decode audio file %q: %w", song_path, err)
+	}
+
+	closeFile = false
+
+	return configureSong(streamer, format), nil
 }
